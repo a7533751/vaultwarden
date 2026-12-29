@@ -1,0 +1,181 @@
+name: Debian Binaries (Upstream Tag)
+run-name: Debian amd64 · ${{ inputs.upstream_tag }} · ${{ inputs.publish_release && 'Release' || 'Artifacts' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Vaultwarden 正式版标签，例如 1.36.0；latest 表示最新正式版'
+        type: string
+        required: true
+        default: latest
+      feature_set:
+        description: 'Cargo features（空格分隔；上游已移除的 vendored_openssl 会自动跳过）'
+        type: string
+        required: true
+        default: 'sqlite mysql postgresql vendored_openssl'
+      publish_release:
+        description: '同时在本仓库正式发布 GitHub Release（默认只上传 Actions 构建产物）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      sha: ${{ steps.source.outputs.sha }}
+      features: ${{ steps.source.outputs.features }}
+    steps:
+      - name: Verify official release and pin both builds to one commit
+        id: source
+        shell: python
+        env:
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          FEATURES: ${{ inputs.feature_set }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import base64, json, os, re, tomllib
+          from urllib.request import Request, urlopen
+
+          def upstream(path):
+              url = f'https://api.github.com/repos/dani-garcia/vaultwarden/{path}'
+              request = Request(url, headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN']})
+              with urlopen(request, timeout=30) as response:
+                  return json.load(response)
+
+          requested = os.environ['REQUESTED_TAG'].strip()
+          version = r'[0-9]+\.[0-9]+\.[0-9]+'
+          if requested != 'latest' and not re.fullmatch('v?' + version, requested):
+              raise SystemExit('Expected a release tag such as 1.36.0 or latest')
+          requested = requested.removeprefix('v')
+          release = upstream('releases/latest' if requested == 'latest' else f'releases/tags/{requested}')
+          tag = release['tag_name']
+          if release['draft'] or release['prerelease'] or not re.fullmatch(version, tag) or requested not in ('latest', tag):
+              raise SystemExit('Not a matching stable Vaultwarden release')
+          sha = upstream(f'commits/refs/tags/{tag}')['sha']
+          if not re.fullmatch(r'[0-9a-f]{40}', sha):
+              raise SystemExit('Invalid upstream commit')
+
+          manifest = upstream(f'contents/Cargo.toml?ref={sha}')
+          available = tomllib.loads(base64.b64decode(manifest['content']).decode())['features']
+          features = list(dict.fromkeys(os.environ['FEATURES'].replace(',', ' ').split()))
+          if 'vendored_openssl' in features and 'vendored_openssl' not in available:
+              print(f'::notice::{tag} does not define vendored_openssl; omitting it')
+              features.remove('vendored_openssl')
+          if not set(features).intersection({'sqlite', 'sqlite_system', 'mysql', 'postgresql'}):
+              raise SystemExit('Select at least one database backend')
+          for feature in features:
+              if feature not in available or feature == 'unsafe_test_mode' or not re.fullmatch(r'[a-zA-Z0-9_-]+', feature):
+                  raise SystemExit(f'Unsupported or unsafe feature for {tag}: {feature!r}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              for key, value in [('tag', tag), ('sha', sha), ('features', ' '.join(features))]:
+                  print(f'{key}={value}')
+                  print(f'{key}={value}', file=output)
+
+  build:
+    needs: resolve
+    name: Debian ${{ matrix.suite }} · ${{ needs.resolve.outputs.tag }} · amd64
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [buster, bullseye]
+    env:
+      VW_VERSION: ${{ needs.resolve.outputs.tag }}
+      FEATURES: ${{ needs.resolve.outputs.features }}
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - name: Check out this repository's packaging helper
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: builder
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Check out unmodified Vaultwarden source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: dani-garcia/vaultwarden
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: upstream
+          persist-credentials: false
+      - name: Build and smoke-test in Debian
+        shell: bash
+        run: |
+          # Keep Actions on the host and do not pass GitHub credentials to the build.
+          mkdir -p artifacts
+          docker run --rm -i --platform linux/amd64 \
+            -v "$PWD/upstream:/src" -w /src \
+            -v "$PWD/builder/tools/build-debian-binary.sh:/build.sh:ro" \
+            -v "$PWD/artifacts:/out" \
+            -e VW_VERSION -e FEATURES -e SUITE -e VW_KEEP_APT_SOURCES=1 \
+            "debian:${SUITE}-slim" bash -euo pipefail <<'BUILD'
+          export DEBIAN_FRONTEND=noninteractive
+          printf 'deb [check-valid-until=no] http://archive.debian.org/debian %s main\n' "$SUITE" > /etc/apt/sources.list
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl cmake
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          export PATH="/root/.cargo/bin:$PATH"
+          # The helper selects Rust from the upstream tag's rust-toolchain.toml.
+          bash /build.sh --suite "$SUITE" --install-deps --features "$FEATURES" --out-dir /out
+          package="vaultwarden-x86_64-unknown-linux-gnu-$SUITE"
+          "/out/$package/vaultwarden" --version | grep -Fx "Vaultwarden $VW_VERSION"
+          mv "/out/$package.tar.gz" "/out/vaultwarden-$VW_VERSION-$SUITE-amd64.tar.gz"
+          BUILD
+          cd artifacts
+          sha256sum "vaultwarden-$VW_VERSION-$SUITE-amd64.tar.gz" > "$SUITE.sha256"
+      - name: Upload Debian package and checksum
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: vaultwarden-${{ needs.resolve.outputs.tag }}-${{ matrix.suite }}-amd64
+          path: |
+            artifacts/*.tar.gz
+            artifacts/*.sha256
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    if: ${{ inputs.publish_release }}
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: vw-debian-release-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Collect both Debian builds
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: vaultwarden-${{ needs.resolve.outputs.tag }}-*-amd64
+          merge-multiple: true
+          path: dist
+      - name: Publish a new release in this repository only
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+          FEATURES: ${{ needs.resolve.outputs.features }}
+        run: |
+          release="vw-debian-$TAG"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$release" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$release" <<< "$refs"; then
+            echo "::error::Release tag $release already exists; refusing to overwrite it."
+            exit 1
+          fi
+          packages=("vaultwarden-$TAG-buster-amd64.tar.gz" "vaultwarden-$TAG-bullseye-amd64.tar.gz")
+          sha256sum "${packages[@]}" > SHA256SUMS
+          cat buster.sha256 bullseye.sha256 | diff -u - SHA256SUMS
+          gh release create "$release" "${packages[@]}" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "Vaultwarden $TAG · Debian 10/11 amd64" --notes-file - <<NOTES
+          Server binaries only; Web Vault is not included.
+          Upstream source: https://github.com/dani-garcia/vaultwarden/tree/$SOURCE_SHA
+          Cargo features: $FEATURES
+          The release tag and GitHub source archives refer to the builder ($GITHUB_SHA).
+          NOTES
